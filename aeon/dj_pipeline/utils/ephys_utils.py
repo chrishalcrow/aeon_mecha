@@ -30,6 +30,31 @@ DEVICE_PROBE_TYPE_MAP = {
 DEVICE_NAMES = list(DEVICE_PROBE_TYPE_MAP.keys())
 
 
+def load_recording_from_block(abs_ephys_files, fs_hz, gain_to_uV, offset_to_uV, num_channels, probe_info):
+    """Load recording using `recording_info` from Ephys.EphysBlock.fetch_recording_info`."""
+    import spikeinterface.full as si
+    from spikeinterface.extractors.neuropixels_utils import get_neuropixels_sample_shifts_from_probe
+
+    si_recs = [
+        read_amplifier_recording(
+            abs_ephys_file,
+            num_channels,
+            fs_hz,
+            gain_to_uV,
+            offset_to_uV,
+        )
+        for abs_ephys_file in abs_ephys_files
+    ]
+    recording = si.concatenate_recordings(si_recs)
+
+    probe = read_full_neuropixels_probe(*probe_info)
+    recording.set_probe(probe=probe)
+    sample_shifts = get_neuropixels_sample_shifts_from_probe(probe)
+    recording.set_property("inter_sample_shift", sample_shifts)
+
+    return recording
+
+
 def read_full_neuropixels_probe(probe_filepath, probe_part_number):
     """Get a Neuropixels probe.
 

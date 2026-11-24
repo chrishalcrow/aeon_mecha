@@ -240,6 +240,8 @@ class PreProcessing(dj.Computed):
         electrodes_df = electrodes_query.to_pandas(order_by="electrode").reset_index()
         electrodes_df.drop(columns=list(key), inplace=True, errors="ignore")
 
+        recording_info = (ephys.EphysBlock & key).fetch_recording_info()
+
         return (
             electrodes_df,
             output_dir,
@@ -247,6 +249,7 @@ class PreProcessing(dj.Computed):
             recording_dir,
             params,
             si_pipeline,
+            recording_info,
         )
 
     def make_compute(
@@ -258,6 +261,7 @@ class PreProcessing(dj.Computed):
         recording_dir: Path,
         params: dict[str, Any],
         si_pipeline: dict[str, dict[str, Any]],
+        recording_info,
     ) -> tuple[Path, datetime, Path]:
         """Preprocess ephys data for spike sorting.
 
@@ -271,6 +275,7 @@ class PreProcessing(dj.Computed):
             recording_dir: Directory for recording files
             params: SortingParamSet params
             si_pipeline: SpikeInterface preprocessing pipeline dict to apply
+            recording_info: tuple of information from Ephys.EphysBlock.fetch_recording_info
 
         Returns:
             Tuple of (output_dir, execution_time, recording_dir)
@@ -283,7 +288,9 @@ class PreProcessing(dj.Computed):
 
         execution_time = datetime.now(UTC)
 
-        si_recording = (ephys.EphysBlock & key).load_recording()
+        from utils.ephys_utils import load_recording_from_block
+
+        si_recording = load_recording_from_block(*recording_info)
 
         # select just the channels in the ElectrodeGroup
         si_recording = si_recording.select_channels(si_recording.channel_ids[electrodes_df.channel_idx])
