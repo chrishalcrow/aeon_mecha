@@ -20,8 +20,11 @@ from aeon.dj_pipeline.utils.ephys_utils import (
     harp_to_naive,
     load_device_channel_map,
     parse_epoch_metadata,
+    read_amplifier_recording,
+    read_full_neuropixels_probe,
     read_onix_ts,
     read_probe_assignments,
+    resolve_epoch_probe_json,
     resolve_harp,
     resolve_raw_dir_and_epochs,
 )
@@ -225,6 +228,23 @@ class EphysEpochConfig(dj.Imported):
         -> ElectrodeConfig
         config_file_name: varchar(255)  # basename of this probe's ProbeInterface JSON
         """
+
+        def load_probe(self):
+            """Load the probe for a given insertion."""
+            key = self.fetch1("KEY")
+
+            config_file_name = key["config_file_name"]
+            epoch_dir = (EphysEpoch & key).fetch1("epoch_dir")
+
+            raw_ephys_dir = acquisition.Experiment.get_data_directory(key, directory_type="raw-ephys")
+
+            epoch_path = raw_ephys_dir / epoch_dir
+            probe_filepath = resolve_epoch_probe_json(raw_ephys_dir, epoch_path, config_file_name)
+
+            probe_part_number = ((ProbeInsertion & key) * Probe).to_dicts()[0]["probe_part_number"]
+            probe = read_full_neuropixels_probe(probe_filepath, probe_part_number)
+
+            return probe
 
     def make(self, key: dict[str, Any]) -> None:
         """Discover probes for an epoch; register ProbeInsertion + ElectrodeConfig.
@@ -706,6 +726,68 @@ class EphysBlock(dj.Manual):
     block_start: datetime(6)  # start of an ephys block (in synced clock - i.e. HARP clock)
     block_end: datetime(6)    # end of an ephys block (in synced clock - i.e. HARP clock)
     """
+
+    def load_recording(self):
+        """Load recording."""
+        import spikeinterface.full as si
+        from spikeinterface.extractors.neuropixels_utils import get_neuropixels_sample_shifts_from_probe
+
+        key = self.fetch1("KEY")
+
+        ephys_block_info = EphysBlockInfo & key
+
+        if not ephys_block_info:
+            raise ValueError("No EphysBlockInfo for this EphysBlock")
+
+        # Load ephys data
+        ephys_files, dir_types = (
+            EphysChunk.File
+            & (EphysBlockInfo.Chunk & key)
+            & ["file_name LIKE '%AmplifierData%.bin'", "file_name LIKE '%Probe%.arrow'"]
+        ).to_arrays("file_path", "directory_type", order_by="chunk_start")
+
+        # read all this from elsewhere. Only binary recordings require number of channels,
+        # and all of our recorded data has 384 channels.
+        fs_hz = 30_000
+        gain_to_uV = 3.05176
+        offset_to_uV = -2048 * gain_to_uV
+        num_channels = 384
+
+        si_recs = [
+            read_amplifier_recording(
+                acquisition.Experiment.get_data_directory(key, directory_type=d) / f,
+                num_channels,
+                fs_hz,
+                gain_to_uV,
+                offset_to_uV,
+            )
+            for f, d in zip(ephys_files, dir_types, strict=True)
+        ]
+        recording = si.concatenate_recordings(si_recs)
+
+        ### load the probe
+
+        # probe = (EphysEpochConfig.Insertion & key)[0].load_probe()
+
+        # get any epoch with this probe insertion and electrode config
+        epoch_insertion = (EphysEpochConfig.Insertion & key).to_dicts()[0]
+
+        config_file_name = epoch_insertion["config_file_name"]
+        epoch_dir = (EphysEpoch & epoch_insertion).fetch1("epoch_dir")
+
+        raw_ephys_dir = acquisition.Experiment.get_data_directory(key, directory_type="raw-ephys")
+
+        epoch_path = raw_ephys_dir / epoch_dir
+        probe_filepath = resolve_epoch_probe_json(raw_ephys_dir, epoch_path, config_file_name)
+
+        probe_part_number = ((ProbeInsertion & key) * Probe).to_dicts()[0]["probe_part_number"]
+        probe = read_full_neuropixels_probe(probe_filepath, probe_part_number)
+
+        recording.set_probe(probe=probe)
+        sample_shifts = get_neuropixels_sample_shifts_from_probe(probe)
+        recording.set_property("inter_sample_shift", sample_shifts)
+
+        return recording
 
 
 @schema

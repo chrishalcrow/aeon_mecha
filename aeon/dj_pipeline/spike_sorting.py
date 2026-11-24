@@ -19,7 +19,6 @@ import datajoint as dj
 import joblib
 import numpy as np
 import pandas as pd
-from spikeinterface.extractors.neuropixels_utils import get_neuropixels_sample_shifts_from_probe
 from swc.aeon.io import api as io_api
 
 from aeon.dj_pipeline import get_schema_name
@@ -27,9 +26,7 @@ from aeon.dj_pipeline.utils.ephys_preprocessing import resolve_preprocessing_pip
 from aeon.dj_pipeline.utils.ephys_utils import (
     find_nearest_window,
     read_amplifier_recording,
-    read_full_neuropixels_probe,
     read_onix_ts,
-    resolve_epoch_probe_json,
 )
 from aeon.dj_pipeline.utils.paths import get_sorting_root_dir, scratch_recording_dir
 from aeon.dj_pipeline.utils.spike_sorting_utils import (
@@ -229,13 +226,6 @@ class PreProcessing(dj.Computed):
         recording_dir.mkdir(parents=True, exist_ok=True)
         recording_file = recording_dir / "si_recording.pkl"
 
-        # Load ephys data
-        ephys_files, dir_types = (
-            ephys.EphysChunk.File
-            & (ephys.EphysBlockInfo.Chunk & key)
-            & ["file_name LIKE '%AmplifierData%.bin'", "file_name LIKE '%Probe%.arrow'"]
-        ).to_arrays("file_path", "directory_type", order_by="chunk_start")
-
         # Channels
         electrodes_query = (
             ephys.EphysBlockInfo.Channel
@@ -250,39 +240,11 @@ class PreProcessing(dj.Computed):
         electrodes_df = electrodes_query.to_pandas(order_by="electrode").reset_index()
         electrodes_df.drop(columns=list(key), inplace=True, errors="ignore")
 
-        raw_ephys_dir = acquisition.Experiment.get_data_directory(key, directory_type="raw-ephys")
-
-        # get any epoch with this probe insertion and electrode config
-        epoch_insertion = (ephys.EphysEpochConfig.Insertion & key).to_dicts()[0]
-
-        config_file_name = epoch_insertion["config_file_name"]
-        epoch_dir = (ephys.EphysEpoch & epoch_insertion).fetch1("epoch_dir")
-
-        epoch_path = raw_ephys_dir / epoch_dir
-        probe_filepath = resolve_epoch_probe_json(raw_ephys_dir, epoch_path, config_file_name)
-
-        # get probe part number
-        probe_part_number = ((SortingTask & key) * ephys.Probe).to_dicts()[0]["probe_part_number"]
-
-        num_channels = len(ephys.ElectrodeConfig.Electrode & key)
-        fs_hz = NP2_FS_HZ
-        # Neuropixels 2.0 gain - TODO: read this from the metadata
-        gain_to_uV = 3.05176
-        offset_to_uV = -2048 * gain_to_uV
-
         return (
-            ephys_files,
-            dir_types,
             electrodes_df,
-            num_channels,
-            fs_hz,
-            gain_to_uV,
-            offset_to_uV,
             output_dir,
             recording_file,
             recording_dir,
-            probe_filepath,
-            probe_part_number,
             params,
             si_pipeline,
         )
@@ -290,18 +252,10 @@ class PreProcessing(dj.Computed):
     def make_compute(
         self,
         key: dict[str, Any],
-        ephys_files: list[str],
-        dir_types: list[str],
         electrodes_df: pd.DataFrame,
-        num_channels: int,
-        fs_hz: float,
-        gain_to_uV: float,
-        offset_to_uV: float,
         output_dir: Path,
         recording_file: Path,
         recording_dir: Path,
-        probe_filepath: str,
-        probe_part_number: str,
         params: dict[str, Any],
         si_pipeline: dict[str, dict[str, Any]],
     ) -> tuple[Path, datetime, Path]:
@@ -311,18 +265,10 @@ class PreProcessing(dj.Computed):
 
         Args:
             key: Sorting task key
-            ephys_files: List of ephys file paths
-            dir_types: Directory types for each file
             electrodes_df: Electrode configuration dataframe
-            num_channels: Total number of channels
-            fs_hz: Sampling frequency
-            gain_to_uV: Gain conversion factor
-            offset_to_uV: Offset conversion factor
             output_dir: Output directory path
             recording_file: Path to save recording object
             recording_dir: Directory for recording files
-            probe_filepath: Filepath to json file of probe
-            probe_part_number: NeuroPixels probe part number (e.g. "NP2013")
             params: SortingParamSet params
             si_pipeline: SpikeInterface preprocessing pipeline dict to apply
 
@@ -337,25 +283,7 @@ class PreProcessing(dj.Computed):
 
         execution_time = datetime.now(UTC)
 
-        # Concatenate the block's AmplifierData chunks (compressed .zarr twin if present).
-        si_recs = [
-            read_amplifier_recording(
-                acquisition.Experiment.get_data_directory(key, directory_type=d) / f,
-                num_channels,
-                fs_hz,
-                gain_to_uV,
-                offset_to_uV,
-            )
-            for f, d in zip(ephys_files, dir_types, strict=True)
-        ]
-        si_recording = si.concatenate_recordings(si_recs)
-
-        probe = read_full_neuropixels_probe(probe_filepath, probe_part_number)
-
-        # `si_recording` is the full 384 channel recording
-        si_recording.set_probe(probe=probe)
-        sample_shifts = get_neuropixels_sample_shifts_from_probe(probe)
-        si_recording.set_property("inter_sample_shift", sample_shifts)
+        si_recording = (ephys.EphysBlock & key).load_recording()
 
         # select just the channels in the ElectrodeGroup
         si_recording = si_recording.select_channels(si_recording.channel_ids[electrodes_df.channel_idx])
