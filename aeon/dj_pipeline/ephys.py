@@ -709,6 +709,22 @@ class EphysBlock(dj.Manual):
 
 
 @schema
+class EphysBlockSet(dj.Manual):
+    """User-defined set of `EphysBlock`s."""
+
+    definition = """
+    blockset_id: int    # internal index for block
+    -> ProbeInsertion
+    """
+
+    class Block(dj.Part):
+        definition = """
+        -> master
+        -> EphysBlock
+        """
+
+
+@schema
 class EphysBlockInfo(dj.Imported):
     definition = """
     -> EphysBlock
