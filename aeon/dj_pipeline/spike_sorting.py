@@ -1212,6 +1212,91 @@ class GlobalUnit(dj.Manual):
     """
 
 
+class FastUnitMatching(dj.Computed):
+    """Unit matching directly on analyzers."""
+
+    definition = """
+    -> SortingParamSet
+    -> EphysBlockSet
+    -> UnitMatchingParamSet
+    ---
+    -> UnitCuration
+    """
+
+    def make(self, key):
+        """Match all sortings from a EphysBlockSet."""
+        import spikeinterface.full as si
+
+        from aeon.dj_pipeline.ephys import EphysBlockInfo, EphysBlockSet
+
+        sorted_blocks = EphysBlockSet.Block.to_dicts(order_by="block_start")
+        sorting_param_set_key = SortingParamSet & key
+
+        # block_keys = [block["block_start"] + "_" + block["block_end"] for block in sorted_blocks]
+
+        # matching_table = pd.DataFrame(columns=(["global_index"] + block_keys))
+
+        block_1 = sorted_blocks[0]
+        block_2 = sorted_blocks[1]
+
+        chunks_in_block_1 = EphysBlockInfo.Chunk & block_1
+        chunks_in_block_2 = EphysBlockInfo.Chunk & block_2
+
+        chunks_in_both_blocks = chunks_in_block_1 + chunks_in_block_2
+        num_samples_in_overlap_chunks = [chunk["ephys_num_samples"] for chunk in chunks_in_both_blocks]
+        len_of_shared_chunks = np.sum(np.array(num_samples_in_overlap_chunks))
+
+        output_dir_1 = get_sorting_root_dir() / (PreProcessing & block_1 & sorting_param_set_key).fetch1(
+            "sorting_output_dir"
+        )
+        output_dir_2 = get_sorting_root_dir() / (PreProcessing & block_2 & sorting_param_set_key).fetch1(
+            "sorting_output_dir"
+        )
+
+        analyzer_path_1 = resolve_analyzer_dir(output_dir_1)
+        analyzer_path_2 = resolve_analyzer_dir(output_dir_2)
+
+        analyzer_1 = si.load_sorting_analyzer(
+            analyzer_path_1, lazy=True, read_only=True, load_extensions=False
+        )
+        analyzer_2 = si.load_sorting_analyzer(
+            analyzer_path_2, lazy=True, read_only=True, load_extensions=False
+        )
+
+        num_samples_1 = analyzer_1.get_num_samples()
+
+        sliced_sorting_1 = analyzer_1.sorting.frame_slice(
+            start_frame=num_samples_1 - len_of_shared_chunks, end_frame=num_samples_1
+        )
+        sliced_sorting_2 = analyzer_2.sorting.frame_slice(start_frame=0, end_frame=len_of_shared_chunks)
+
+        comparison = si.compare_two_sorters(sliced_sorting_1, sliced_sorting_2)
+
+        return comparison
+
+        # hungarian_match = comparison.hungarian_match_12
+
+        # global_id = minimum_global_id
+
+        # data = []
+        # for unit_1 in sliced_sorting_1:
+        #     if unit_1 not in matching_table[block_key_1]:
+        #         # unit not in table, need to add it
+        #         global_id += 1
+        #         unit_2 = hungarian_match[unit_1]  # no match => unit_2 = -1
+        #         data.append([global_id, unit_1, unit_2])
+        #     else:
+        #         # unit already in table
+        #         if unit_1 in hungarian_match.items():
+        #             # a match, unit already here, so edit dataframe
+        #             matching_table[block_key_2].iloc[unit_1] = hungarian_match[unit_1]
+        #         # else the unit is already in table and already matched => do nothing
+
+        # matching_table.save()
+
+        # add matching table as filepath to FastUnitMatching
+
+
 def _find_applied_curation_analyzer(key: dict, curation_id: int) -> Path | None:
     """Return the curated analyzer folder for ``curation_id``, or None if it hasn't been applied yet."""
     # lazy import to avoid circular imports: spike_sorting_curation imports this module
