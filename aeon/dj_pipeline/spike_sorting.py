@@ -225,14 +225,10 @@ class PreProcessing(dj.Computed):
 
         # Load ephys data
         ephys_files, dir_types, num_samples_per_chunk = (
-            (
-                ephys.EphysChunk.File
-                & (ephys.EphysBlockInfo.Chunk & key)
-                & ["file_name LIKE '%AmplifierData%.bin'", "file_name LIKE '%Probe%.arrow'"]
-            )
-            .proj("ephys_num_samples")
-            .to_arrays("file_path", "directory_type", "ephys_num_samples", order_by="chunk_start")
-        )
+            ephys.EphysChunk.File * ephys.EphysChunk.proj("ephys_num_samples")
+            & (ephys.EphysBlockInfo.Chunk & key)
+            & ["file_name LIKE '%AmplifierData%.bin'", "file_name LIKE '%Probe%.arrow'"]
+        ).to_arrays("file_path", "directory_type", "ephys_num_samples", order_by="chunk_start")
 
         # Channels
         electrodes_query = (
