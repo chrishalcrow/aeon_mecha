@@ -211,9 +211,7 @@ def read_amplifier_recording(
     )
 
 
-def get_probe_id_and_part_number(
-    metadata: dict | None, device_name: str, probe_label: str
-) -> tuple[str | None, str]:
+def get_probe_id(metadata: dict | None, device_name: str, probe_label: str) -> str | None:
     """Extract probe identifier from metadata.
 
     For V2Beta hardware (no serial numbers): probe ID = "{device_name}_{label}"
@@ -242,65 +240,36 @@ def get_probe_id_and_part_number(
     """
     default_id = f"{device_name}_{probe_label}"
 
-    if metadata is None:
-        return default_id, ""
+    suffix = probe_label[len("Probe") :]  # "A", "B", ...
+
+    # Only V2 hardware carries an enable flag and a serial in its metadata
+    if metadata is None or device_name != "NeuropixelsV2":
+        return default_id
 
     suffix = probe_label[len("Probe") :]  # "A", "B", ...
-    probe_part_number = ""
 
-    # There are five formats for the metadata. We want the probe block which is either in e.g.:
-    # metadata["ephys"]["Headstage"]["ProbeA"]
-    # metadata["Devices"]["NeuropixelsV2A"] <- V2A refers to the probe label
-    # metadata["NeuropixelsV2"]
-    # metadata["Devices"]["NeuropixelsV2E"] <- V2E refers to the headstage model
-    # metadata["NeuroPixelsV2E"]
-
-    if metadata_ephys := metadata.get("ephys"):
-        probe_block = metadata_ephys["Headstage"][f"Probe{suffix}"]
-        probe_configuration = probe_block["ProbeConfiguration"]
-        enable = probe_block.get("Enable", "true")
-
-        # for this metadata format, we can also get the probe_part_number
-        implant_metadatas = metadata["subject"]["Implants"]
-        for implant_metadata in implant_metadatas:
-            if implant_metadata["Probe"] == f"Probe{suffix}":
-                probe_part_number = implant_metadata.get("ProbePartNumber", "")
+    new_block = metadata.get(f"NeuropixelsV2{suffix}")
+    if isinstance(new_block, dict):
+        # New metadata format: each probe is its own top-level device block
+        # "NeuropixelsV2A"/"NeuropixelsV2B" holding a single "ProbeConfiguration";
+        # the enable flag lives inside the block.
+        enable = new_block.get("Enable", "true")
+        probe_config = new_block.get("ProbeConfiguration", {})
     else:
-        device_metadata = metadata.get("Devices", metadata)
+        enable = "true"
+        probe_config = {}
 
-        if f"NeuropixelsV2{suffix}" in device_metadata:
-            probe_block = device_metadata[f"NeuropixelsV2{suffix}"]
-            probe_configuration = probe_block["ProbeConfiguration"]
-            enable = probe_block.get("Enable", "true")
-
-        else:
-            headstage_block = device_metadata["NeuropixelsV2e"]
-            # Either in e.g. ConfigurationA or e.g. ProbeConfigurationA
-            probe_configuration = (
-                headstage_block.get(f"ProbeConfiguration{suffix}")
-                or headstage_block[f"Configuration{suffix}"]
-            )
-
-            # for this metadata, the enable is at e.g. root/ProbeA
-            enable = device_metadata.get(f"Probe{suffix}", "true")
-
-    if str(enable).lower() == "false":
-        return None, ""
-
-    gain_file = probe_configuration.get("GainCalibrationFileName")
-
-    probe_id = _serial_from_gain_cal(gain_file) or default_id
-    return probe_id, probe_part_number
+    if isinstance(enable, str) and enable.lower() == "false":
+        return None
+    return _serial_from_gain_cal(probe_config.get("GainCalibrationFileName")) or default_id
 
 
 def find_or_create_probe_insertion(
     experiment_name: str,
-    subject: str | None,
+    subject: str,
     probe_id: str,
     probe_insertion_table,
     probe_table,
-    probe_label,
-    epoch_path,
 ) -> dict:
     """Find existing or create new ProbeInsertion for this (experiment, subject, probe).
 
@@ -312,14 +281,14 @@ def find_or_create_probe_insertion(
         probe_id: Probe identifier (serial number)
         probe_insertion_table: The ProbeInsertion table class
         probe_table: The Probe table class
-        probe_label: Label used in probe file (e.g. 'ProbeA')
-        epoch_path: Path to the epoch directory
 
     Returns:
         Dict with ProbeInsertion PK fields
     """
     # Check if a ProbeInsertion already exists for this probe + subject + experiment
-    existing = (probe_insertion_table & {"experiment_name": experiment_name, "probe": probe_id}).to_dicts()
+    existing = (
+        probe_insertion_table & {"experiment_name": experiment_name, "subject": subject, "probe": probe_id}
+    ).to_dicts()
     if existing:
         row = existing[0]
         return {
@@ -328,45 +297,28 @@ def find_or_create_probe_insertion(
             "insertion_number": row["insertion_number"],
         }
 
-    # See if we can read insertions from metadata
-    metadata = parse_epoch_metadata(epoch_path)
-    if metadata is None:
-        raise ValueError(f"Cannot find probe metadata in {epoch_path}.")
-
-    insertion_number = None
-    subject_metadata = metadata.get("subject")
-    if subject_metadata:
-        subject = subject_metadata["Subject"]
-        # using newest format (since golden arrow), where experimenter chooses insertion number
-        implants_metadata = subject_metadata["Implants"]
-        for probe_metadata in implants_metadata:
-            if probe_metadata["Probe"] == probe_label:
-                insertion_number = probe_metadata["InsertionNumber"]
-
-    # if we didn't find any metadata for that probe label
-    if insertion_number is None:
-        # Create new ProbeInsertion with auto-assigned insertion_number
-        existing_nums = (
-            probe_insertion_table & {"experiment_name": experiment_name, "subject": subject}
-        ).to_arrays("insertion_number")
-        insertion_number = int(existing_nums.max()) + 1 if len(existing_nums) > 0 else 1
+    # Create new ProbeInsertion with auto-assigned insertion_number
+    existing_nums = (
+        probe_insertion_table & {"experiment_name": experiment_name, "subject": subject}
+    ).to_arrays("insertion_number")
+    new_num = int(existing_nums.max()) + 1 if len(existing_nums) > 0 else 1
 
     probe_insertion_table.insert1(
         {
             "experiment_name": experiment_name,
             "subject": subject,
-            "insertion_number": insertion_number,
+            "insertion_number": new_num,
             "probe": probe_id,
         }
     )
     logger.info(
         f"Created ProbeInsertion: experiment={experiment_name}, "
-        f"subject={subject}, insertion_number={insertion_number}, probe={probe_id}"
+        f"subject={subject}, insertion_number={new_num}, probe={probe_id}"
     )
     return {
         "experiment_name": experiment_name,
         "subject": subject,
-        "insertion_number": insertion_number,
+        "insertion_number": new_num,
     }
 
 
@@ -378,7 +330,7 @@ def read_probe_assignments(
     probe_info: dict[str, str],
     *,
     override_dir: "Path | None" = None,
-) -> dict | None:
+) -> dict:
     """Read subject-probe mapping from file or carry forward from previous epoch.
 
     Priority:
@@ -395,8 +347,8 @@ def read_probe_assignments(
         probe_labels: Sorted list of probe labels discovered in this epoch
         insertion_table: The EphysEpochConfig.Insertion Part table class
         probe_info: Dict mapping probe_label -> probe_serial (built by caller
-            from get_probe_id_and_part_number()). Used to translate serial-keyed
-            JSON to label-keyed dict.
+            from get_probe_id()). Used to translate serial-keyed JSON to
+            label-keyed dict.
         override_dir: Optional local directory to check first. Useful when
             the epoch directory is read-only (e.g. Ceph without write perms).
 
@@ -442,8 +394,15 @@ def read_probe_assignments(
             )
             return carried
 
-    # Nothing found - ok for new metadata format
-    return None
+    # Nothing found
+    raise FileNotFoundError(
+        f"No probe_assignments.json found in {epoch_path} and no previous "
+        f"EphysEpoch with probe insertions found for experiment "
+        f"'{key['experiment_name']}'. Create a probe_assignments.json file "
+        f"in the first epoch directory with format:\n"
+        f'{{\n  "version": 1,\n  "probe_assignments": {{\n'
+        f'    "<probe_serial>": {{"subject": "<subject_name>"}}\n  }}\n}}'
+    )
 
 
 def _parse_probe_assignments_file(json_path: Path, probe_info: dict[str, str]) -> dict:
@@ -533,7 +492,7 @@ def discover_epoch_probes(epoch_path: Path) -> tuple[str | None, Path | None, li
 
 
 def parse_epoch_metadata(epoch_path: Path) -> dict | None:
-    """Parse Metadata.yml (JSON format) or Metadata.json from an epoch directory.
+    """Parse Metadata.yml (JSON format) from an epoch directory.
 
     Args:
         epoch_path: Path to the epoch directory
@@ -541,21 +500,14 @@ def parse_epoch_metadata(epoch_path: Path) -> dict | None:
     Returns:
         Parsed metadata dict, or None if not found or unparseable.
     """
-    metadata_path = None
-    candidate_metadata_paths = [epoch_path / "Metadata.yml", epoch_path / "Metadata.json"]
-    for candidate_metadata_path in candidate_metadata_paths:
-        if candidate_metadata_path.exists():
-            metadata_path = candidate_metadata_path
-            break
-    if metadata_path is None:
-        logger.warning(f"Could not find Epoch Metadata file in {epoch_path}.")
+    metadata_path = epoch_path / "Metadata.yml"
+    if not metadata_path.exists():
         return None
-
     try:
         with open(metadata_path) as f:
             return json.load(f)  # JSON despite .yml extension
     except (json.JSONDecodeError, OSError) as e:
-        logger.warning(f"Failed to parse {metadata_path}: {e}")
+        logger.warning(f"Failed to parse Metadata.yml at {metadata_path}: {e}")
         return None
 
 
@@ -589,22 +541,11 @@ def parse_metadata_probe_configs(epoch_path: Path) -> dict[str, str | None]:
     Raises:
         FileNotFoundError: If Metadata.yml doesn't exist.
     """
-    data = parse_epoch_metadata(epoch_path)
-    if data is None:
-        raise FileNotFoundError(f"Could not find Epoch Metadata file in {epoch_path}.")
+    metadata_path = Path(epoch_path) / "Metadata.yml"
+    with open(metadata_path) as f:
+        data = json.load(f)  # JSON despite .yml extension
 
     result: dict[str, str | None] = {}
-
-    metadata_ephys = data.get("ephys", {})
-
-    if metadata_ephys:
-        # then we're using version 3
-        headstage_metadata = metadata_ephys.get("Headstage")
-        for key, probe_data in headstage_metadata.items():
-            if re.fullmatch(r"Probe[A-Z]", key):
-                probeinterface_filename = probe_data["ProbeConfiguration"]["ProbeInterfaceFileName"]
-                result[key] = _probe_json_basename(probeinterface_filename)
-        return result
 
     # New metadata format: probe configs are top-level device blocks
     # "NeuropixelsV2A"/"NeuropixelsV2B", each with a single "ProbeConfiguration".
