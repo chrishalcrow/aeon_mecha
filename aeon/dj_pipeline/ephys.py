@@ -459,6 +459,9 @@ class EphysSyncModel(dj.Manual):
 
             sync_end_dt = harp_to_naive(df_row["harp_end"])
 
+            if sync_start_dt == sync_end_dt:
+                continue
+
             with tempfile.TemporaryDirectory() as tmpdir:
                 model_path = Path(tmpdir) / f"{csv_path.stem}.joblib"
                 joblib.dump(df_row["model"], model_path)

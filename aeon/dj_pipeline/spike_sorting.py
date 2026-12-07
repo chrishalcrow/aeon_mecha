@@ -371,7 +371,7 @@ class PreProcessing(dj.Computed):
 
         # 30s chunk_duration matches the raw standalone-compression default; it sets the
         # zarr time-axis chunk size of the preprocessed recording.zarr intermediate.
-        job_kwargs = fork_safe_job_kwargs("30s")
+        job_kwargs = fork_safe_job_kwargs("4s")
 
         # The large, regenerable intermediate lives on scratch (non-backed-up), mirroring
         # the ceph sub-path; si_recording.pkl above stays on ceph with the DB-tracked outputs.
