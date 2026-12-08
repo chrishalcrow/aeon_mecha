@@ -14,16 +14,13 @@ from aeon.dj_pipeline.utils.ephys_utils import (
     DEVICE_NAMES,
     DEVICE_PROBE_TYPE_MAP,
     NP2_FS_HZ,
-    discover_epoch_probes,
     find_nearest_window,
     find_or_create_probe_insertion,
-    get_probe_id,
     harp_to_naive,
     load_device_channel_map,
     parse_epoch_metadata,
     read_amplifier_recording,
     read_onix_ts,
-    read_probe_assignments,
     resolve_harp,
     resolve_raw_dir_and_epochs,
 )
@@ -214,9 +211,6 @@ class EphysEpochConfig(dj.Imported):
     n_probes: int32  # number of probes discovered + registered in this epoch
     """
 
-    # Override probe_assignments.json source dir (used when Ceph is read-only).
-    probe_assignments_override_dir = None
-
     class Insertion(dj.Part):
         definition = """
         # Active ProbeInsertions in this epoch, with their ElectrodeConfig + source JSON
@@ -241,8 +235,8 @@ class EphysEpochConfig(dj.Imported):
         surfacing rather than silently swallowing.
         """
         from aeon.dj_pipeline.utils.ephys_utils import (
+            _serial_from_gain_cal,  # pyright: ignore[reportPrivateUsage]
             create_electrode_config,
-            parse_metadata_probe_configs,
             resolve_epoch_probe_json,
         )
 
@@ -262,30 +256,38 @@ class EphysEpochConfig(dj.Imported):
 
         epoch_path = raw_ephys_dir / epoch_dir
 
-        # Discover probes
-        device_name, _device_dir, probe_labels = discover_epoch_probes(epoch_path)
-        if not probe_labels:
-            raise FileNotFoundError(
-                f"No NeuropixelsV2/Beta probe directories found in {epoch_path}. "
-                f"EphysEpoch was created from this dir, but probe discovery now "
-                f"finds nothing — likely data was removed or moved after ingestion."
-            )
-        if device_name is None:
-            raise RuntimeError(
-                f"discover_epoch_probes returned probe_labels without device_name: {epoch_path}"
-            )
-
         # Parse metadata for probe identity (serial numbers)
         metadata = parse_epoch_metadata(epoch_path)
+        headstage_metadata = metadata["ephys"]["Headstage"]
 
-        # Build probe info, filtering out unconfigured (dummy) probes
+        discriminator_type = headstage_metadata["DiscriminatorType"]
+        device_name = discriminator_type.split("Headstage")[0]
+        probe_type = DEVICE_PROBE_TYPE_MAP.get(device_name)
+        if probe_type is None:
+            raise ValueError(
+                f"Unknown device '{device_name}'. Cannot determine probe_type. "
+                f"Known devices: {list(DEVICE_PROBE_TYPE_MAP.keys())}"
+            )
+        if not (ProbeType & {"probe_type": probe_type}):
+            raise ValueError(f"ProbeType '{probe_type}' not found. Create it first.")
+
+        probe_labels = [key for key in headstage_metadata if "Probe" in key]
+
+        # Find the enabled probes for this epoch, and insert them into the database if needed
         probe_info = {}
         for label in probe_labels:
-            probe_id = get_probe_id(metadata, device_name, label)
-            if probe_id is None:
-                logger.info(f"Skipping {label}: no probe configuration found (disabled/dummy)")
-                continue
-            probe_info[label] = probe_id
+            enabled = headstage_metadata[label]["Enable"]
+            if enabled:
+                probe_gain_file = headstage_metadata[label]["ProbeConfiguration"]["GainCalibrationFileName"]
+                probe_id = _serial_from_gain_cal(probe_gain_file)
+                probe_info[label] = probe_id
+
+                if not (Probe & {"probe": probe_id}):
+                    Probe.insert1(
+                        {"probe": probe_id, "probe_type": probe_type},
+                        skip_duplicates=True,
+                    )
+                    logger.info(f"Auto-created Probe entry: {label}={probe_id} (type={probe_type})")
 
         if not probe_info:
             raise ValueError(
@@ -294,83 +296,42 @@ class EphysEpochConfig(dj.Imported):
                 f"the empty probe directories before re-running EphysEpoch.ingest_epochs()."
             )
 
-        probe_type = DEVICE_PROBE_TYPE_MAP.get(device_name)
-        if probe_type is None:
-            raise ValueError(
-                f"Unknown device '{device_name}'. Cannot determine probe_type. "
-                f"Known devices: {list(DEVICE_PROBE_TYPE_MAP.keys())}"
-            )
+        subject_metadata = metadata["subject"]
+        subject_id = subject_metadata["Subject"]
+        implant_metadata = subject_metadata["Implants"]
 
-        # Register per-probe ElectrodeConfig — fail loud on missing JSON
-        # (silently skipping leaves a downstream gap that's hard to diagnose).
-        probe_configs = parse_metadata_probe_configs(epoch_path)
-        probe_to_econfig: dict[str, dict[str, str]] = {}
-        for label, basename in probe_configs.items():
-            if basename is None:
-                continue  # disabled/spoofed probe
+        # Add insertions: where each probe is in the brain
+        for label, probe_id in probe_info.items():
+            original_json_path = headstage_metadata[label]["ProbeConfiguration"]["ProbeInterfaceFileName"]
+            basename = Path(original_json_path).name
             json_path = resolve_epoch_probe_json(raw_ephys_dir, epoch_path, basename)
             ec_probe_type, ec_config_name = create_electrode_config(
                 json_path=json_path,
                 probe_type_table=ProbeType,
                 electrode_config_table=ElectrodeConfig,
             )
-            probe_to_econfig[label] = {
-                "probe_type": ec_probe_type,
-                "electrode_config_name": ec_config_name,
-                "config_file_name": basename,
-            }
 
-        for label, probe_id in probe_info.items():
-            if not (Probe & {"probe": probe_id}):
-                if not (ProbeType & {"probe_type": probe_type}):
-                    raise ValueError(f"ProbeType '{probe_type}' not found. Create it first.")
-                Probe.insert1(
-                    {"probe": probe_id, "probe_type": probe_type},
-                    skip_duplicates=True,
-                )
-                logger.info(f"Auto-created Probe entry: {label}={probe_id} (type={probe_type})")
+            for implant in implant_metadata:
+                if implant["Probe"] == label:
+                    pi_key = find_or_create_probe_insertion(
+                        key["experiment_name"],
+                        subject_id,
+                        probe_id,
+                        ProbeInsertion,
+                        Probe,
+                    )
+                    self.Insertion.insert1(
+                        {
+                            **key,
+                            **pi_key,
+                            "probe_label": label,
+                            "probe_type": ec_probe_type,
+                            "electrode_config_name": ec_config_name,
+                            "config_file_name": basename,
+                        }
+                    )
 
-        # Read subject-probe mapping
-        active_labels = list(probe_info.keys())
-        probe_assignments = read_probe_assignments(
-            key,
-            epoch_path,
-            active_labels,
-            self.Insertion,
-            probe_info,
-            override_dir=self.probe_assignments_override_dir,
-        )
-
-        # Create/validate ProbeInsertion entries and build Insertion Part rows
-        insertion_entries = []
-        for label in active_labels:
-            probe_id = probe_info[label]
-            if label not in probe_assignments:
-                raise KeyError(
-                    f"Probe '{label}' (serial={probe_id}) is active in this epoch but "
-                    f"has no assignment. Available: {list(probe_assignments.keys())}. "
-                    f"If this is a new probe, add it to probe_assignments.json."
-                )
-            if label not in probe_to_econfig:
-                raise RuntimeError(
-                    f"Probe '{label}' is active but has no resolved ElectrodeConfig. "
-                    f"Metadata.yml's ProbeInterfaceFileName for {label} may be missing "
-                    f"or its JSON cannot be located. This is an invariant violation."
-                )
-            subject = probe_assignments[label]["subject"]
-
-            pi_key = find_or_create_probe_insertion(
-                key["experiment_name"],
-                subject,
-                probe_id,
-                ProbeInsertion,
-                Probe,
-            )
-            insertion_entries.append({**key, **pi_key, "probe_label": label, **probe_to_econfig[label]})
-
-        # Insert master + Part rows
-        self.insert1({**key, "n_probes": len(active_labels)})
-        self.Insertion.insert(insertion_entries)
+        self.insert1({**key, "n_probes": len(probe_info.keys())})
 
 
 @schema

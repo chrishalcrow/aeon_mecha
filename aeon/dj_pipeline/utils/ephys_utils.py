@@ -6,7 +6,6 @@ Used by ephys.py table classes.
 """
 
 import json
-import re
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
@@ -96,7 +95,7 @@ def read_onix_ts(clock_file):
     return onix_ts
 
 
-def _serial_from_gain_cal(gain_cal: str | None) -> str | None:
+def _serial_from_gain_cal(gain_cal: str | None) -> str | None:  # pyright: ignore[reportUnusedFunction]
     r"""Extract the numeric probe serial from a GainCalibrationFileName path.
 
     The serial is the name of the parent directory, e.g.
@@ -218,54 +217,6 @@ def read_amplifier_recording(
     )
 
 
-def get_probe_id(metadata: dict | None, device_name: str, probe_label: str) -> str | None:
-    """Extract probe identifier from metadata.
-
-    For V2Beta hardware (no serial numbers): probe ID = "{device_name}_{label}"
-    For V2 hardware: probe ID = serial number from GainCalibrationFileName.
-        Returns None if the probe is disabled.
-
-    Two V2 metadata layouts are supported:
-        New (>= 2026): metadata["NeuropixelsV2A/B"] top-level device block with
-            an "Enable" flag and a single "ProbeConfiguration".
-        Old: metadata["Devices"]["NeuropixelsV2e"]["ConfigurationA/B"], with the
-            enable flag at metadata["Devices"]["ProbeA/B"] = "true"/"false".
-
-    Args:
-        metadata: Parsed Metadata.yml dict, or None
-        device_name: Hardware device name (e.g., "NeuropixelsV2Beta", "NeuropixelsV2")
-        probe_label: Probe label from filename (e.g., "ProbeA", "ProbeB")
-
-    Returns:
-        Probe identifier string, or None for disabled probes.
-    """
-    default_id = f"{device_name}_{probe_label}"
-
-    # Only V2 hardware carries an enable flag and a serial in its metadata
-    if metadata is None or device_name != "NeuropixelsV2":
-        return default_id
-
-    suffix = probe_label[len("Probe") :]  # "A", "B", ...
-
-    new_block = metadata.get(f"NeuropixelsV2{suffix}")
-    if isinstance(new_block, dict):
-        # New metadata format: each probe is its own top-level device block
-        # "NeuropixelsV2A"/"NeuropixelsV2B" holding a single "ProbeConfiguration";
-        # the enable flag lives inside the block.
-        enable = new_block.get("Enable", "true")
-        probe_config = new_block.get("ProbeConfiguration", {})
-    else:
-        # Old metadata format: Devices.NeuropixelsV2e.ConfigurationA/B, with the
-        # enable flag at Devices.ProbeA/B = "true"/"false".
-        devices = metadata.get("Devices", {})
-        enable = devices.get(probe_label, "true")
-        probe_config = devices.get("NeuropixelsV2e", {}).get(f"Configuration{suffix}", {})
-
-    if isinstance(enable, str) and enable.lower() == "false":
-        return None
-    return _serial_from_gain_cal(probe_config.get("GainCalibrationFileName")) or default_id
-
-
 def find_or_create_probe_insertion(
     experiment_name: str,
     subject: str,
@@ -324,256 +275,25 @@ def find_or_create_probe_insertion(
     }
 
 
-def read_probe_assignments(
-    key: dict,
-    epoch_path: Path,
-    probe_labels: list[str],
-    insertion_table,
-    probe_info: dict[str, str],
-    *,
-    override_dir: "Path | None" = None,
-) -> dict:
-    """Read subject-probe mapping from file or carry forward from previous epoch.
+def parse_epoch_metadata(epoch_path: Path) -> dict:
+    """Parse Metadata.json from an epoch directory.
 
-    Priority:
-    1. probe_assignments.json in ``override_dir`` (if provided)
-    2. probe_assignments.json in the epoch directory on Ceph
-    3. Carry-forward from most recent EphysEpoch (same experiment) with Insertion entries
-
-    Carry-forward is scoped to the current experiment (experiment_name in key).
-    It cannot cross experiment boundaries.
-
-    Args:
-        key: Epoch key (experiment_name, epoch_start)
-        epoch_path: Path to epoch directory on Ceph
-        probe_labels: Sorted list of probe labels discovered in this epoch
-        insertion_table: The EphysEpochConfig.Insertion Part table class
-        probe_info: Dict mapping probe_label -> probe_serial (built by caller
-            from get_probe_id()). Used to translate serial-keyed JSON to
-            label-keyed dict.
-        override_dir: Optional local directory to check first. Useful when
-            the epoch directory is read-only (e.g. Ceph without write perms).
-
-    Returns:
-        Dict mapping probe_label -> {"subject": str}
-    """
-    # Priority 1: override directory (local fallback for read-only Ceph)
-    if override_dir is not None:
-        override_path = Path(override_dir) / "probe_assignments.json"
-        if override_path.exists():
-            logger.info(f"Reading probe assignments from override: {override_path}")
-            return _parse_probe_assignments_file(override_path, probe_info)
-
-    # Priority 2: JSON file in epoch directory
-    json_path = epoch_path / "probe_assignments.json"
-    if json_path.exists():
-        return _parse_probe_assignments_file(json_path, probe_info)
-
-    # Priority 3: Carry-forward from most recent epoch in same experiment
-    previous_insertions = (
-        (
-            insertion_table
-            & {"experiment_name": key["experiment_name"]}
-            & f'epoch_start < "{key["epoch_start"]}"'
-        )
-        .proj("probe_label", "subject")
-        .to_dicts(order_by="epoch_start DESC")
-    )
-
-    if previous_insertions:
-        # Use only entries from the most recent epoch (first row, ordered DESC)
-        latest_start = previous_insertions[0]["epoch_start"]
-        carried = {
-            row["probe_label"]: {"subject": row["subject"]}
-            for row in previous_insertions
-            if row["epoch_start"] == latest_start
-        }
-
-        if carried:
-            logger.info(
-                f"Carried forward probe assignments from epoch {latest_start} "
-                f"for {key['experiment_name']}: {carried}"
-            )
-            return carried
-
-    # Nothing found
-    raise FileNotFoundError(
-        f"No probe_assignments.json found in {epoch_path} and no previous "
-        f"EphysEpoch with probe insertions found for experiment "
-        f"'{key['experiment_name']}'. Create a probe_assignments.json file "
-        f"in the first epoch directory with format:\n"
-        f'{{\n  "version": 1,\n  "probe_assignments": {{\n'
-        f'    "<probe_serial>": {{"subject": "<subject_name>"}}\n  }}\n}}'
-    )
-
-
-def _parse_probe_assignments_file(json_path: Path, probe_info: dict[str, str]) -> dict:
-    """Parse probe_assignments.json and translate serial-keyed entries to label-keyed.
-
-    Args:
-        json_path: Path to the JSON file
-        probe_info: Dict mapping probe_label -> probe_serial (from EphysEpoch.make)
-
-    Returns:
-        Dict mapping probe_label -> {"subject": str}
-    """
-    data = json.loads(json_path.read_text())
-
-    if "version" not in data:
-        raise ValueError(
-            f"probe_assignments.json at {json_path} is missing 'version' field. "
-            f'Expected format: {{"version": 1, "probe_assignments": {{...}}}}'
-        )
-    if data["version"] != 1:
-        raise ValueError(
-            f"probe_assignments.json at {json_path} has unsupported version "
-            f"{data['version']}. Only version 1 is supported."
-        )
-    if "probe_assignments" not in data:
-        raise ValueError(
-            f"probe_assignments.json at {json_path} is missing 'probe_assignments' "
-            f'field. Expected format: {{"version": 1, "probe_assignments": {{...}}}}'
-        )
-
-    assignments_by_serial = data["probe_assignments"]
-
-    # Translate serial -> label using probe_info (label -> serial)
-    result = {}
-    for label, serial in probe_info.items():
-        if serial not in assignments_by_serial:
-            raise ValueError(
-                f"Probe serial '{serial}' (label '{label}') not found in "
-                f"{json_path}. Available serials: {list(assignments_by_serial.keys())}. "
-                f"Add an entry for this serial in the probe_assignments section."
-            )
-        entry = assignments_by_serial[serial]
-        if "subject" not in entry:
-            raise ValueError(f"Entry for serial '{serial}' in {json_path} is missing 'subject' field.")
-        result[label] = {"subject": entry["subject"]}
-
-    return result
-
-
-def discover_epoch_probes(epoch_path: Path) -> tuple[str | None, Path | None, list[str]]:
-    """Discover ephys device and probe labels in an epoch directory.
-
-    Looks for known device subdirectories (NeuropixelsV2Beta, NeuropixelsV2)
-    and parses probe labels from amplifier binary filenames.
+    Raises an error if file does not exist or cannot parse.
 
     Args:
         epoch_path: Path to the epoch directory
 
     Returns:
-        Tuple of (device_name, device_dir, sorted_probe_labels).
-        If no ephys data found, returns (None, None, []).
+        Parsed metadata dict
     """
-    device_name = None
-    device_dir = None
-    for subdir_name in DEVICE_NAMES:
-        candidate = epoch_path / subdir_name
-        if candidate.exists() and candidate.is_dir():
-            device_name = subdir_name
-            device_dir = candidate
-            break
-
-    if device_name is None or device_dir is None:
-        return None, None, []
-
-    amplifier_files = sorted(device_dir.glob(f"{device_name}_Probe*_AmplifierData_*.bin"))
-    if not amplifier_files:
-        return device_name, device_dir, []
-
-    # e.g., "NeuropixelsV2Beta_ProbeA_AmplifierData_0.bin" -> "ProbeA"
-    probe_labels = set()
-    for f in amplifier_files:
-        match = re.search(rf"{device_name}_(Probe[A-Z])_AmplifierData", f.name)
-        if match:
-            probe_labels.add(match.group(1))
-
-    return device_name, device_dir, sorted(probe_labels)
-
-
-def parse_epoch_metadata(epoch_path: Path) -> dict | None:
-    """Parse Metadata.yml (JSON format) from an epoch directory.
-
-    Args:
-        epoch_path: Path to the epoch directory
-
-    Returns:
-        Parsed metadata dict, or None if not found or unparseable.
-    """
-    metadata_path = epoch_path / "Metadata.yml"
+    metadata_path = epoch_path / "Metadata.json"
     if not metadata_path.exists():
-        return None
+        raise ValueError(f"Metadata path {metadata_path} oes not exist.")
     try:
         with open(metadata_path) as f:
             return json.load(f)  # JSON despite .yml extension
     except (json.JSONDecodeError, OSError) as e:
-        logger.warning(f"Failed to parse Metadata.yml at {metadata_path}: {e}")
-        return None
-
-
-def _probe_json_basename(pifn: str | None) -> str | None:
-    """Return the basename of a (possibly Windows-style) ProbeInterfaceFileName.
-
-    None/empty indicates a disabled/spoofed probe.
-    """
-    if pifn is None or pifn == "":
-        return None
-    return PureWindowsPath(pifn).name or Path(pifn).name
-
-
-def parse_metadata_probe_configs(epoch_path: Path) -> dict[str, str | None]:
-    """Extract per-probe config-file basenames from an epoch's Metadata.yml.
-
-    Reads ``ProbeInterfaceFileName`` for each probe, supporting two layouts:
-        New (>= 2026): top-level ``NeuropixelsV2A/B.ProbeConfiguration``.
-        Old: ``Devices.NeuropixelsV2e.ConfigurationA/B``.
-
-    Args:
-        epoch_path: Path to the epoch directory containing Metadata.yml.
-
-    Returns:
-        Dict mapping ``"ProbeA" | "ProbeB" | ...`` to JSON basename or None.
-        None indicates a disabled/spoofed probe (ProbeInterfaceFileName is
-        null in the metadata).
-
-    Raises:
-        FileNotFoundError: If Metadata.yml doesn't exist.
-    """
-    metadata_path = Path(epoch_path) / "Metadata.yml"
-    with open(metadata_path) as f:
-        data = json.load(f)  # JSON despite .yml extension
-
-    result: dict[str, str | None] = {}
-
-    # New metadata format: probe configs are top-level device blocks
-    # "NeuropixelsV2A"/"NeuropixelsV2B", each with a single "ProbeConfiguration".
-    new_blocks = {
-        k: v
-        for k, v in data.items()
-        if re.fullmatch(r"NeuropixelsV2[A-Z]", k) and isinstance(v, dict) and "ProbeConfiguration" in v
-    }
-    if new_blocks:
-        for dev_key, block in new_blocks.items():
-            suffix = dev_key[len("NeuropixelsV2") :]  # "A", "B", ...
-            probe_config = block.get("ProbeConfiguration") or {}
-            pifn = probe_config.get("ProbeInterfaceFileName")
-            result[f"Probe{suffix}"] = _probe_json_basename(pifn)
-        return result
-
-    # Old metadata format: Devices.NeuropixelsV2e.ConfigurationA/B.
-    npx = data.get("Devices", {}).get("NeuropixelsV2e", {})
-    for cfg_key, cfg_value in npx.items():
-        if not cfg_key.startswith("Configuration"):
-            continue
-        suffix = cfg_key[len("Configuration") :]  # "A", "B", ...
-        probe_label = f"Probe{suffix}"
-        if not isinstance(cfg_value, dict):
-            result[probe_label] = None
-            continue
-        result[probe_label] = _probe_json_basename(cfg_value.get("ProbeInterfaceFileName"))
-    return result
+        raise ValueError(f"Failed to parse file at {metadata_path}: {e}") from e
 
 
 def resolve_epoch_probe_json(
