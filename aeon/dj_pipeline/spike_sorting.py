@@ -356,12 +356,14 @@ class PreProcessing(dj.Computed):
 
         pipeline_before = insert_bad_channels_into_pipeline(pipeline_before, electrodes_df, si_recording)
         pipeline_after = insert_bad_channels_into_pipeline(pipeline_after, electrodes_df, si_recording)
+        electrode_group_ids = si_recording.channel_ids[electrodes_df.channel_idx]
 
         si_recording = si.preprocessing.unsigned_to_signed(si_recording)
         si_recording = si.preprocessing.apply_preprocessing_pipeline(si_recording, pipeline_before)
 
-        # select just the channels in the ElectrodeGroup
-        si_recording = si_recording.select_channels(si_recording.channel_ids[electrodes_df.channel_idx])
+        # In case a preprocessing step removes some channels, we check which ones are still here:
+        kept_channel_ids = [c for c in electrode_group_ids if c in si_recording.channel_ids]
+        si_recording = si_recording.select_channels(kept_channel_ids)
 
         # Run preprocessing and save results to output folder
         si_recording = si.preprocessing.apply_preprocessing_pipeline(si_recording, pipeline_after)
@@ -1073,7 +1075,7 @@ class SyncedSpikes(dj.Imported):
 
         # Load ephys onix times
         _clock_query = (
-            ephys.EphysChunk.File
+            ephys.EphysChunk.File * ephys.EphysChunk.proj("ephys_num_samples")
             & (ephys.EphysBlockInfo.Chunk & key)
             & ["file_name LIKE '%Clock%.bin'", "file_name LIKE '%Probe%.arrow'"]
         )
@@ -1088,11 +1090,22 @@ class SyncedSpikes(dj.Imported):
         # that lost its tail instead is extrapolated at its own tick rate, by at most 1 s.
         onix_times, amp_lengths = [], []
         for clock_row in _clock_rows:
-            amp_len = clock_row["ephys_num_samples"]
             clock_file = clock_row["file_path"]
             dir_type = clock_row["directory_type"]
+            amp_len = clock_row["ephys_num_samples"]
 
             ephys_dir = acquisition.Experiment.get_data_directory(key, directory_type=dir_type)
+
+            # TODO: when all data have `ephys_num_samples`, delete this if statement
+            if amp_len is None:
+                # All ingested arrow data has `ephys_num_samples`, so just need to do this for binary files
+                num_channels = len(ephys.ElectrodeConfig.Electrode & key)
+                amp_len = read_amplifier_recording(
+                    ephys_dir / clock_file.replace("Clock", "AmplifierData"),
+                    NP2_FS_HZ,
+                    num_channels,
+                ).get_num_samples()
+
             onix_ts = read_onix_ts(ephys_dir / clock_file)
             onix_times.append(
                 extend_clock(onix_ts, amp_len, max_extrapolation=int(NP2_FS_HZ), name=clock_file)

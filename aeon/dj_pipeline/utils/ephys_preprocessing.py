@@ -18,10 +18,10 @@ a pipeline dict written inline::
 
     "SI_PREPROCESSING_PARAMS": {
         "si_pipeline": {
-            "before_splitting": {
+            "before_channel_selection": {
                 "common_reference": {"operator": "median"},
             },
-            "after_splitting": {
+            "after_channel_selection": {
                 "bandpass_filter": {"freq_min": 250, "freq_max": 6000},
             },
         }
@@ -38,10 +38,10 @@ Register a pipeline under a name, from this module or any other::
     register_preprocessing(
         "my_pipeline",
         {
-            "before_splitting": {
+            "before_channel_selection": {
                 "common_reference": {"operator": "median"},
             },
-            "after_splitting": {
+            "after_channel_selection": {
                 "bandpass_filter": {"freq_min": 250, "freq_max": 6000},
             },
         },
@@ -100,12 +100,11 @@ def resolve_preprocessing_pipeline(
                 f"Unknown preprocessing pipeline '{si_pipeline}'. "
                 f"Registered: {sorted(_PREPROCESSING_PIPELINES)}"
             )
-        pipeline_before = _PREPROCESSING_PIPELINES[si_pipeline].get("before_splitting", {})
-        pipeline_after = _PREPROCESSING_PIPELINES[si_pipeline].get("after_splitting", {})
-    elif isinstance(si_pipeline, dict):
-        if si_pipeline.keys() <= {"before_splitting", "after_splitting"}:
-            pipeline_before = si_pipeline.get("before_splitting", {})
-            pipeline_after = si_pipeline.get("after_splitting", {})
+        si_pipeline = _PREPROCESSING_PIPELINES[si_pipeline]
+    if isinstance(si_pipeline, dict):
+        if si_pipeline.keys() <= {"before_channel_selection", "after_channel_selection"}:
+            pipeline_before = si_pipeline.get("before_channel_selection", {})
+            pipeline_after = si_pipeline.get("after_channel_selection", {})
         else:
             # backwards compatibility for existing paramsets
             # TODO: check existing paramsets and remove if we can
@@ -146,8 +145,8 @@ def insert_bad_channels_into_pipeline(si_pipeline, electrodes_df, recording):
 register_preprocessing(
     "aeon_default",
     {
-        "before_splitting": {},
-        "after_splitting": {
+        "before_channel_selection": {},
+        "after_channel_selection": {
             "bandpass_filter": {"freq_min": 300, "freq_max": 6000},
             "common_reference": {"operator": "median"},
         },

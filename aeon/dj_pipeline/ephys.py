@@ -543,13 +543,19 @@ class EphysChunk(dj.Manual):
         # {(epoch_start, probe_label): ProbeInsertion key}
         insertion_lookup: dict[tuple[datetime, str], dict] = {}
         epoch_probe_labels = []
+        config_num_channels: dict[tuple[datetime, str], int] = {}
         for entry in (EphysEpochConfig.Insertion & exp_key).to_dicts():
-            insertion_lookup[(entry["epoch_start"], entry["probe_label"])] = {
+            probe_label = entry["probe_label"]
+            insertion_lookup[(entry["epoch_start"], probe_label)] = {
                 "experiment_name": entry["experiment_name"],
                 "subject": entry["subject"],
                 "insertion_number": entry["insertion_number"],
             }
             epoch_probe_labels.append(entry["probe_label"])
+            # config_num_channels only used for binary files. Arrow files store num_channels in metadata
+            config_num_channels[(entry["epoch_start"], probe_label)] = len(
+                ElectrodeConfig.Electrode & {"electrode_config_name": entry["electrode_config_name"]}
+            )
 
         if not insertion_lookup:
             logger.warning(
@@ -706,9 +712,7 @@ class EphysChunk(dj.Manual):
             if ephys_file.suffix == ".arrow":
                 num_samples = len(onix_ts)
             else:
-                # every binary recording we have saved has 384 channels. Currently each chunk is unaware of
-                # its corresponding probe, so we cannot currently read the number of channels easily
-                num_channels = 384
+                num_channels = config_num_channels[(epoch_start, probe_label)]
                 num_samples = read_amplifier_recording(
                     ephys_file, fs_hz=NP2_FS_HZ, num_channels=num_channels
                 ).get_num_samples()
