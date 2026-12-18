@@ -7,7 +7,6 @@ sorting, postprocessing, exports, and ingestion of sorted units/waveforms.
 import importlib
 import json
 import os
-import shutil
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterator
@@ -24,15 +23,16 @@ from swc.aeon.io import api as io_api
 from aeon.dj_pipeline import get_schema_name
 from aeon.dj_pipeline.utils.ephys_preprocessing import resolve_preprocessing_pipeline
 from aeon.dj_pipeline.utils.ephys_utils import (
+    NP2_FS_HZ,
     find_nearest_window,
     read_amplifier_recording,
     read_onix_ts,
 )
-from aeon.dj_pipeline.utils.paths import get_sorting_root_dir, scratch_recording_dir
+from aeon.dj_pipeline.utils.paths import get_sorting_root_dir
 from aeon.dj_pipeline.utils.spike_sorting_utils import (
+    SortingPaths,
     extend_clock,
     fork_safe_job_kwargs,
-    resolve_analyzer_dir,
     strip_non_numeric_properties,
 )
 
@@ -41,9 +41,6 @@ ephys = importlib.import_module("aeon.dj_pipeline.ephys")
 
 schema = dj.Schema(get_schema_name("spike_sorting"))
 logger = dj.logger
-
-# Neuropixels 2.0 sampling rate - TODO: read this from the metadata
-NP2_FS_HZ = 30e3
 
 
 @schema
@@ -153,6 +150,38 @@ class SortingTask(dj.Manual):
     -> SortingParamSet
     """
 
+    @classmethod
+    def infer_output_dir(cls, key: dict[str, Any], mkdir: bool = False) -> Path:
+        """Generate standardized output directory path for sorting results.
+
+        Args:
+            key: Sorting task key with experiment, block, and parameter info
+            mkdir: Create directory if it doesn't exist
+
+        Returns:
+            Path to the sorting output directory
+        """
+        sorting_method = (SortingMethod * SortingParamSet & key).fetch1("sorting_method")
+        start_str = key["block_start"].strftime("%Y-%m-%dT%H-%M-%S")
+        end_str = key["block_end"].strftime("%Y-%m-%dT%H-%M-%S")
+
+        output_dir = (
+            get_sorting_root_dir()
+            / key["experiment_name"]
+            / key["subject"]
+            / f"insertion_{key['insertion_number']}"
+            / "ephys_blocks"
+            / f"{start_str}_{end_str}"
+            / key["electrode_group"]
+            / f"{sorting_method}_{key['paramset_id']}"
+        )
+
+        if mkdir:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"{output_dir} created!")
+
+        return output_dir
+
 
 @schema
 class PreProcessing(dj.Computed):
@@ -173,58 +202,28 @@ class PreProcessing(dj.Computed):
         """
 
     @classmethod
-    def infer_output_dir(cls, key: dict[str, Any], relative: bool = False, mkdir: bool = False) -> Path:
-        """Generate standardized output directory path for sorting results.
+    def paths(cls, key: dict[str, Any]) -> SortingPaths:
+        """Return the file layout of a populated sorting task.
 
         Args:
-            key: Sorting task key with experiment, block, and parameter info
-            relative: Return path relative to sorting root directory
-            mkdir: Create directory if it doesn't exist
+            key: Key restricting PreProcessing to a single sorting task.
 
         Returns:
-            Path to the sorting output directory
+            The task's ``SortingPaths``, rooted at the stored ``sorting_output_dir``.
         """
-        sorting_root_dir = get_sorting_root_dir()
-        sorting_method = (SortingMethod * SortingParamSet & key).fetch1("sorting_method")
-        start_str = key["block_start"].strftime("%Y-%m-%dT%H-%M-%S")
-        end_str = key["block_end"].strftime("%Y-%m-%dT%H-%M-%S")
-
-        output_dir = (
-            sorting_root_dir
-            / key["experiment_name"]
-            / key["subject"]
-            / f"insertion_{key['insertion_number']}"
-            / "ephys_blocks"
-            / f"{start_str}_{end_str}"
-            / key["electrode_group"]
-            / f"{sorting_method}_{key['paramset_id']}"
-        )
-
-        if mkdir:
-            output_dir.mkdir(parents=True, exist_ok=True)
-            logger.info(f"{output_dir} created!")
-
-        return output_dir.relative_to(sorting_root_dir) if relative else output_dir
+        return SortingPaths(get_sorting_root_dir() / (cls & key).fetch1("sorting_output_dir"))
 
     def make_fetch(self, key):
         """Fetch ephys data and metadata, prepare output directory, and define preprocessing parameters."""
         # Resolve the preprocessing pipeline first, so a malformed paramset fails before
         # anything is created on disk.
         params = (SortingParamSet & key).fetch1("params")
-        si_pipeline = resolve_preprocessing_pipeline(params.get("SI_PREPROCESSING_PARAMS") or {})
+        pipeline_before, pipeline_after = resolve_preprocessing_pipeline(
+            params.get("SI_PREPROCESSING_PARAMS") or {}
+        )
 
-        # Safety check: refuse to overwrite existing data on ceph
-        output_dir = self.infer_output_dir(key)
-        if output_dir.exists() and any(output_dir.iterdir()):
-            raise FileExistsError(
-                f"Output directory already contains data: {output_dir}. "
-                "Refusing to overwrite existing sorting data."
-            )
         # Create output directory
-        output_dir = self.infer_output_dir(key, mkdir=True)
-        recording_dir = output_dir.parent / "recording"
-        recording_dir.mkdir(parents=True, exist_ok=True)
-        recording_file = recording_dir / "si_recording.pkl"
+        paths = SortingPaths(SortingTask.infer_output_dir(key, mkdir=True))
 
         # Channels
         electrodes_query = (
@@ -241,28 +240,25 @@ class PreProcessing(dj.Computed):
         electrodes_df.drop(columns=list(key), inplace=True, errors="ignore")
 
         recording_info = (ephys.EphysBlock & key).fetch_recording_info()
-
         return (
             electrodes_df,
-            output_dir,
-            recording_file,
-            recording_dir,
+            paths,
             params,
-            si_pipeline,
             recording_info,
+            pipeline_before,
+            pipeline_after,
         )
 
     def make_compute(
         self,
         key: dict[str, Any],
         electrodes_df: pd.DataFrame,
-        output_dir: Path,
-        recording_file: Path,
-        recording_dir: Path,
+        paths: SortingPaths,
+        recording_info: tuple,
         params: dict[str, Any],
-        si_pipeline: dict[str, dict[str, Any]],
-        recording_info,
-    ) -> tuple[Path, datetime, Path]:
+        pipeline_before: dict[str, dict[str, Any]],
+        pipeline_after: dict[str, dict[str, Any]],
+    ) -> tuple[SortingPaths, datetime]:
         """Preprocess ephys data for spike sorting.
 
         Performs data concatenation, channel selection, filtering, and probe setup.
@@ -270,21 +266,26 @@ class PreProcessing(dj.Computed):
         Args:
             key: Sorting task key
             electrodes_df: Electrode configuration dataframe
-            output_dir: Output directory path
-            recording_file: Path to save recording object
-            recording_dir: Directory for recording files
+           num_channels: Total number of channels
+            fs_hz: Sampling frequency
+            gain_to_uV: Gain conversion factor
+            offset_to_uV: Offset conversion factor
+            num_samples_per_chunk: number of samples in each chunk in ephys_files
+            paths: File layout of this sorting task
+            recording_info: recording info
+            probe_filepath: Filepath to json file of probe
+            probe_part_number: NeuroPixels probe part number (e.g. "NP2013")
             params: SortingParamSet params
-            si_pipeline: SpikeInterface preprocessing pipeline dict to apply
-            recording_info: tuple of information from Ephys.EphysBlock.fetch_recording_info
+            pipeline_before: SpikeInterface preprocessing pipeline to apply before splitting into groups
+            pipeline_after: SpikeInterface preprocessing pipeline to apply after splitting into groups
 
         Returns:
-            Tuple of (output_dir, execution_time, recording_dir)
+            Tuple of (paths, execution_time)
         """
         import spikeinterface as si
 
         # registers sorters/preprocessing/exporters submodules on the package
         import spikeinterface.full  # noqa: F401  # pyright: ignore[reportUnusedImport]
-        from spikeinterface import sorters
 
         execution_time = datetime.now(UTC)
 
@@ -292,13 +293,18 @@ class PreProcessing(dj.Computed):
 
         si_recording = load_recording_from_block(*recording_info)
 
-        # select just the channels in the ElectrodeGroup
-        si_recording = si_recording.select_channels(si_recording.channel_ids[electrodes_df.channel_idx])
+        electrode_group_ids = si_recording.channel_ids[electrodes_df.channel_idx]
+
+        si_recording = si.preprocessing.unsigned_to_signed(si_recording)
+        si_recording = si.preprocessing.apply_preprocessing_pipeline(si_recording, pipeline_before)
+
+        # In case a preprocessing step removes some channels, we check which ones are still here:
+        kept_channel_ids = [c for c in electrode_group_ids if c in si_recording.channel_ids]
+        si_recording = si_recording.select_channels(kept_channel_ids)
 
         # Run preprocessing and save results to output folder
-        si_recording = si.preprocessing.unsigned_to_signed(si_recording)
-        si_recording = si.preprocessing.apply_preprocessing_pipeline(si_recording, si_pipeline)
-        si_recording.dump_to_pickle(file_path=recording_file, relative_to=output_dir)
+        si_recording = si.preprocessing.apply_preprocessing_pipeline(si_recording, pipeline_after)
+        si_recording.dump_to_pickle(file_path=paths.recording_pkl, relative_to=paths.task_dir)
 
         save_format = params.get("save_format", "zarr")
 
@@ -306,58 +312,53 @@ class PreProcessing(dj.Computed):
         # zarr time-axis chunk size of the preprocessed recording.zarr intermediate.
         job_kwargs = fork_safe_job_kwargs("30s")
 
-        # The large, regenerable intermediate lives on scratch (non-backed-up), mirroring
-        # the ceph sub-path; si_recording.pkl above stays on ceph with the DB-tracked outputs.
-        intermediate_dir = scratch_recording_dir(recording_file.parent)
-        intermediate_dir.mkdir(parents=True, exist_ok=True)
+        # The large, regenerable intermediate goes to /ceph/scratch (not backed up), mirroring
+        # the /ceph/aeon sub-path; si_recording.pkl stays in /ceph/aeon with the DB-tracked outputs.
+        paths.scratch_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            # ``find_preprocessed_recording`` raises ValueError if multiple recordings are found
+            existing_rec_path = paths.find_preprocessed_recording()
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                saved_num_samples = si.load(existing_rec_path).get_num_samples()
+            except Exception as e:
+                logger.warning(f"Could not load {existing_rec_path} ({e}). Rewriting it.")
+                saved_num_samples = None
+            if saved_num_samples == si_recording.get_num_samples():
+                logger.info(f"{existing_rec_path} already exists and has the right size. Skipping write.")
+                return paths, execution_time
 
         if save_format == "zarr":
-            zarr_path = intermediate_dir / "recording.zarr"
-            if zarr_path.exists():
-                logger.info(f"{zarr_path} already exists. Skipping zarr write.")
-            else:
-                strip_non_numeric_properties(si_recording)
-                logger.info(f"Writing zarr recording to {zarr_path}...")
-                si_recording.save(
-                    format="zarr",
-                    folder=zarr_path,
-                    **sorters.basesorter.get_job_kwargs(job_kwargs, True),
-                )
-        else:
-            binary_file_path = intermediate_dir / "recording.dat"
-            if binary_file_path.exists():
-                load_and_verify_binary_file(
-                    binary_file_path=binary_file_path, se_recording_obj=si_recording
-                )
-                logger.info(f"{binary_file_path} already exists. Skipping writing binary file.")
-            else:
-                logger.info(f"Writing binary recording to {binary_file_path}...")
-                si.core.write_binary_recording(
-                    recording=si_recording,
-                    file_paths=[binary_file_path],
-                    dtype="int16",
-                    **sorters.basesorter.get_job_kwargs(job_kwargs, True),
-                )
+            strip_non_numeric_properties(si_recording)
 
-        return output_dir, execution_time, recording_dir
+        logger.info(f"Writing recording to {paths.recording_save_path}...")
+        si_recording.save(
+            format=save_format,
+            folder=paths.recording_save_path,
+            overwrite=True,
+            **job_kwargs,
+        )
 
-    def make_insert(self, key, output_dir, execution_time, recording_dir):
+        return paths, execution_time
+
+    def make_insert(self, key, paths, execution_time):
         """Insert preprocessing results into the database, including file references."""
         self.insert1(
             {
                 **key,
-                "sorting_output_dir": output_dir.relative_to(get_sorting_root_dir()).as_posix(),
+                "sorting_output_dir": paths.task_dir.relative_to(get_sorting_root_dir()).as_posix(),
                 "execution_time": execution_time,
                 "execution_duration": (datetime.now(UTC) - execution_time).total_seconds() / 3600,
             }
         )
         self.File.insert(
             [
-                {**key, "file_name": f.relative_to(output_dir.parent).as_posix(), "file": f}
-                for f in recording_dir.rglob("*")
+                {**key, "file_name": f.relative_to(paths.task_dir).as_posix(), "file": f}
+                for f in paths.task_dir.glob("si_recording*")
                 if f.is_file()
-                and f.name != "recording.dat"
-                and not f.is_relative_to(recording_dir / "recording.zarr")
             ]
         )
 
@@ -380,26 +381,14 @@ class SpikeSorting(dj.Computed):
         """
 
     def make_fetch(self, key):
-        """Fetch recording and parameters for spike sorting."""
-        sorting_root_dir = get_sorting_root_dir()
-        # Load recording object.
+        """Fetch the task's file layout and the sorting parameters."""
         sorting_method, params = (SortingTask * SortingParamSet & key).fetch1("sorting_method", "params")
-        output_dir = sorting_root_dir / (PreProcessing & key).fetch1("sorting_output_dir")
-
-        try:
-            recording_file = Path(
-                (PreProcessing.File & key & "file_name LIKE '%si_recording.pkl'").fetch1("file").full_path
-            )
-        except dj.errors.DataJointError:
-            recording_file = output_dir.parent / "recording" / "si_recording.pkl"
-
-        return recording_file, output_dir, params, sorting_method
+        return PreProcessing.paths(key), params, sorting_method
 
     def make_compute(
         self,
         key: dict[str, Any],
-        recording_file: Path,
-        output_dir: Path,
+        paths: SortingPaths,
         params: dict[str, Any],
         sorting_method: str,
     ) -> tuple[Path, datetime, float]:
@@ -407,13 +396,12 @@ class SpikeSorting(dj.Computed):
 
         Args:
             key: Sorting task key
-            recording_file: Path to preprocessed recording
-            output_dir: Base output directory
+            paths: File layout of this sorting task
             params: Sorting parameters dictionary
             sorting_method: Name of sorting algorithm (e.g., kilosort2)
 
         Returns:
-            Tuple of (sorting_output_dir, execution_time, execution_duration)
+            Tuple of (sorting_dir, execution_time, execution_duration)
         """
         # Set PyTorch CUDA memory allocator configuration BEFORE importing PyTorch
         # Note: PYTORCH_CUDA_ALLOC_CONF must be set BEFORE PyTorch is imported to take effect.
@@ -434,16 +422,13 @@ class SpikeSorting(dj.Computed):
 
         execution_time = datetime.now(UTC)
         sorter_name = sorting_method.replace(".", "_")
-        sorting_output_dir = output_dir / "spike_sorting"
-        # Safety check: refuse to overwrite existing data on ceph
-        if sorting_output_dir.exists() and any(sorting_output_dir.iterdir()):
+        # Safety check: refuse to overwrite a completed sorting on ceph
+        if paths.sorting_pkl.exists():
             raise FileExistsError(
-                f"Sorting output directory already contains data: {sorting_output_dir}. "
-                "Refusing to overwrite existing sorting data."
+                f"{paths.sorting_dir} contains a completed spike sorting. "
+                "Refusing to overwrite existing data."
             )
-        si_recording: si.BaseRecording = si.load(recording_file, base_folder=output_dir)
 
-        save_format = params.get("save_format", "zarr")
         sorting_params = params["SI_SORTING_PARAMS"].copy()
 
         if sorting_method == "kilosort4" and "clear_cache" not in sorting_params:
@@ -459,30 +444,12 @@ class SpikeSorting(dj.Computed):
             job_kwargs = fork_safe_job_kwargs("30s", max_jobs=sorting_params.get("n_jobs"))
             sorting_params = {**job_kwargs, **sorting_params, "n_jobs": job_kwargs["n_jobs"]}
 
-        intermediate_dir = scratch_recording_dir(Path(recording_file).parent)
-        if save_format == "zarr":
-            zarr_path = intermediate_dir / "recording.zarr"
-            if not zarr_path.exists():
-                raise FileNotFoundError(
-                    f"Preprocessed recording missing at {zarr_path}. It is deleted after a "
-                    "successful sort; to re-sort, delete this block's PreProcessing entry "
-                    "(cascades to SpikeSorting) and re-populate it."
-                )
-            recording_for_sorting = si.load(zarr_path)
-        else:
-            binary_file_path = intermediate_dir / "recording.dat"
-            recording_for_sorting = load_and_verify_binary_file(
-                binary_file_path=binary_file_path, se_recording_obj=si_recording
-            )
-            if not recording_for_sorting.binary_compatible_with(
-                dtype="int16", time_axis=0, file_paths_length=1
-            ):
-                raise ValueError(f"Incompatible binary file for spike sorting: {binary_file_path}")
+        recording_for_sorting = si.load(paths.find_preprocessed_recording())
 
         si_sorting: si.sorters.BaseSorter = si.sorters.run_sorter(
             sorter_name=sorter_name,
             recording=recording_for_sorting,
-            folder=sorting_output_dir,
+            folder=paths.sorting_dir,
             remove_existing_folder=True,
             verbose=True,
             singularity_image=sorter_name not in si.sorters.installed_sorters(),
@@ -490,39 +457,22 @@ class SpikeSorting(dj.Computed):
         )
 
         # Save sorting object
-        sorting_save_path = sorting_output_dir / "si_sorting.pkl"
-        si_sorting.dump_to_pickle(sorting_save_path, relative_to=output_dir)
+        si_sorting.dump_to_pickle(paths.sorting_pkl, relative_to=paths.task_dir)
 
         execution_duration = (datetime.now(UTC) - execution_time).total_seconds() / 3600
 
-        return sorting_output_dir, execution_time, execution_duration
+        return paths.sorting_dir, execution_time, execution_duration
 
-    def make_insert(self, key, sorting_output_dir, execution_time, execution_duration):
+    def make_insert(self, key, sorting_dir, execution_time, execution_duration):
         """Insert spike sorting results into the database, including file references."""
         self.insert1({**key, "execution_time": execution_time, "execution_duration": execution_duration})
         self.File.insert(
             [
-                {**key, "file_name": f.relative_to(sorting_output_dir).as_posix(), "file": f}
-                for f in sorting_output_dir.rglob("*")
+                {**key, "file_name": f.relative_to(sorting_dir).as_posix(), "file": f}
+                for f in sorting_dir.rglob("*")
                 if f.is_file()
             ]
         )
-
-        # recording.zarr is a large, regenerable intermediate that only sorting reads, so
-        # reclaim it now. It is shared by all paramsets of this block + electrode group, so
-        # skip the delete while a sibling paramset is preprocessed but not yet sorted.
-        # Both sides are projected to their primary keys: PreProcessing and SpikeSorting
-        # share the secondary attributes `execution_time` / `execution_duration`, and
-        # DataJoint 2.x rejects a join on attributes that carry no common lineage.
-        shared_key = {k: v for k, v in key.items() if k != "paramset_id"}
-        if not ((PreProcessing & shared_key).proj() - SpikeSorting.proj()):
-            recording_dir = (
-                get_sorting_root_dir() / (PreProcessing & key).fetch1("sorting_output_dir")
-            ).parent / "recording"
-            recording_zarr = scratch_recording_dir(recording_dir) / "recording.zarr"
-            if recording_zarr.exists():
-                shutil.rmtree(recording_zarr, ignore_errors=True)
-                logger.info(f"Deleted {recording_zarr} after sorting.")
 
 
 @schema
@@ -543,48 +493,27 @@ class PostProcessing(dj.Computed):
         """
 
     def make_fetch(self, key):
-        """Fetch recording and sorting results for post-processing."""
-        sorting_root_dir = get_sorting_root_dir()
-        # Load recording object.
-        _sorting_method, params = (SortingTask * SortingParamSet & key).fetch1("sorting_method", "params")
-        output_dir = sorting_root_dir / (PreProcessing & key).fetch1("sorting_output_dir")
-
-        try:
-            recording_file = Path(
-                (PreProcessing.File & key & "file_name LIKE '%si_recording.pkl'").fetch1("file").full_path
-            )
-        except dj.errors.DataJointError:
-            recording_file = output_dir.parent / "recording" / "si_recording.pkl"
-        try:
-            sorting_file = Path(
-                (SpikeSorting.File & key & "file_name LIKE '%si_sorting.pkl'").fetch1("file").full_path
-            )
-        except dj.errors.DataJointError:
-            sorting_file = output_dir / "spike_sorting" / "si_sorting.pkl"
-
-        return recording_file, sorting_file, output_dir, params
+        """Fetch the task's file layout and the post-processing parameters."""
+        params = (SortingParamSet & key).fetch1("params")
+        return PreProcessing.paths(key), params
 
     def make_compute(
         self,
         key: dict[str, Any],
-        recording_file: Path,
-        sorting_file: Path,
-        output_dir: Path,
+        paths: SortingPaths,
         params: dict[str, Any],
-    ) -> tuple[Path, datetime, float]:
+    ) -> tuple[Path, SortingPaths, datetime, float]:
         """Post-process spike sorting results with quality assessment.
 
         Runs SpikeInterface sorting analyzer to compute quality metrics and extensions.
 
         Args:
             key: Sorting task key
-            recording_file: Path to recording object
-            sorting_file: Path to sorting results
-            output_dir: Base output directory
-            params: Post-processing parameters
+            paths: File layout of this sorting task
+            params: SortingParamSet params
 
         Returns:
-            Tuple of (analyzer_output_dir, execution_time, execution_duration)
+            Tuple of (analyzer_output_dir, paths, execution_time, execution_duration)
         """
         import spikeinterface as si
 
@@ -593,8 +522,13 @@ class PostProcessing(dj.Computed):
 
         execution_time = datetime.now(UTC)
 
-        si_recording: si.BaseRecording = si.load(recording_file, base_folder=output_dir)
-        si_sorting: si.sorters.BaseSorter = si.load(sorting_file, base_folder=output_dir)
+        # The recording pickle contains all provenance, and we want this attached to the analyzer.
+        # But this loads and applies the preprocessing lazily => is slow
+        si_recording = si.load(paths.recording_pkl, base_folder=paths.task_dir)
+        # The cached recording is already preprocessed => much faster for postprocessing
+        cached_recording = si.load(paths.find_preprocessed_recording())
+
+        si_sorting: si.sorters.BaseSorter = si.load(paths.sorting_pkl, base_folder=paths.task_dir)
 
         postprocessing_params = params["SI_POSTPROCESSING_PARAMS"]
 
@@ -607,8 +541,7 @@ class PostProcessing(dj.Computed):
 
         save_format = params.get("save_format", "zarr")
         analyzer_format = "zarr" if save_format == "zarr" else "binary_folder"
-        analyzer_name = "sorting_analyzer.zarr" if save_format == "zarr" else "sorting_analyzer"
-        analyzer_output_dir = output_dir / analyzer_name
+        analyzer_output_dir = paths.analyzer_dir(save_format)
 
         if analyzer_output_dir.exists() and any(analyzer_output_dir.iterdir()):
             raise FileExistsError(
@@ -620,7 +553,7 @@ class PostProcessing(dj.Computed):
             logger.info("No units found in sorting object. Skipping sorting analyzer.")
             analyzer_output_dir.mkdir(parents=True, exist_ok=True)
             execution_duration = (datetime.now(UTC) - execution_time).total_seconds() / 3600
-            return analyzer_output_dir, execution_time, execution_duration
+            return analyzer_output_dir, paths, execution_time, execution_duration
 
         sorting_analyzer = si.create_sorting_analyzer(
             sorting=si_sorting,
@@ -631,6 +564,9 @@ class PostProcessing(dj.Computed):
             overwrite=True,
             **job_kwargs,
         )
+
+        # Use the cached_recording for actual computation
+        sorting_analyzer.set_temporary_recording(cached_recording)
 
         # The order of extension computation is drawn from sorting_analyzer.get_computable_extensions()
         # each extension is parameterized by params specified in extensions_params dictionary
@@ -646,9 +582,9 @@ class PostProcessing(dj.Computed):
 
         execution_duration = (datetime.now(UTC) - execution_time).total_seconds() / 3600
 
-        return analyzer_output_dir, execution_time, execution_duration
+        return analyzer_output_dir, paths, execution_time, execution_duration
 
-    def make_insert(self, key, analyzer_output_dir, execution_time, execution_duration):
+    def make_insert(self, key, analyzer_output_dir, paths, execution_time, execution_duration):
         """Insert post-processing results into the database, including file references."""
         self.insert1(
             {
@@ -664,6 +600,10 @@ class PostProcessing(dj.Computed):
                 if f.is_file()
             ]
         )
+
+        # The preprocessed recording is a large, regenerable intermediate that only
+        # SpikeSorting and PostProcessing read, so reclaim it now.
+        logger.info(f"Deleted {paths.remove_preprocessed_recording()} after post-processing.")
 
 
 @schema
@@ -692,10 +632,7 @@ class SIExport(dj.Computed):
 
         execution_time = datetime.now(UTC)
 
-        sorting_root_dir = get_sorting_root_dir()
-        output_dir = sorting_root_dir / (PreProcessing & key).fetch1("sorting_output_dir")
-
-        analyzer_output_dir = resolve_analyzer_dir(output_dir)
+        analyzer_output_dir = PreProcessing.paths(key).find_analyzer()
         sorting_analyzer = si.load_sorting_analyzer(folder=analyzer_output_dir)
 
         execution_duration_hours = (datetime.now(UTC) - execution_time).total_seconds() / 3600
@@ -1046,39 +983,51 @@ class SyncedSpikes(dj.Imported):
 
         # Load ephys onix times
         _clock_query = (
-            ephys.EphysChunk.File
+            ephys.EphysChunk.File * ephys.EphysChunk.proj("ephys_num_samples")
             & (ephys.EphysBlockInfo.Chunk & key)
             & ["file_name LIKE '%Clock%.bin'", "file_name LIKE '%Probe%.arrow'"]
         )
         _clock_rows = _clock_query.to_dicts(order_by="chunk_start")
         _pk = _clock_query.primary_key
         ephys_file_keys = [{k: r[k] for k in _pk} for r in _clock_rows]
-        ephys_files = [r["file_path"] for r in _clock_rows]
-        dir_types = [r["directory_type"] for r in _clock_rows]
 
         # Spike indices count samples of the AmplifierData files concatenated in PreProcessing, so
         # the chunk boundaries come from those files, not from the Clock files. They differ when an
         # amplifier file lost its tail e.g. due to a copying error.
         # Its samples still start at Clock[0], so sample k of a chunk sits at Clock[k]. A Clock file
         # that lost its tail instead is extrapolated at its own tick rate, by at most 1 s.
-        num_channels = len(ephys.ElectrodeConfig.Electrode & key)
         onix_times, amp_lengths = [], []
-        for f, d in zip(ephys_files, dir_types, strict=True):
-            ephys_dir = acquisition.Experiment.get_data_directory(key, directory_type=d)
-            amp_len = read_amplifier_recording(
-                ephys_dir / f.replace("Clock", "AmplifierData"), num_channels, NP2_FS_HZ
-            ).get_num_samples()
-            onix_ts = read_onix_ts(ephys_dir / f)
-            onix_times.append(extend_clock(onix_ts, amp_len, max_extrapolation=int(NP2_FS_HZ), name=f))
+        for clock_row in _clock_rows:
+            clock_file = clock_row["file_path"]
+            dir_type = clock_row["directory_type"]
+            amp_len = clock_row["ephys_num_samples"]
+
+            ephys_dir = acquisition.Experiment.get_data_directory(key, directory_type=dir_type)
+
+            # TODO: when all data have `ephys_num_samples`, delete this if statement
+            if amp_len is None:
+                # All ingested arrow data has `ephys_num_samples`, so just need to do this for binary files
+                num_channels = len(ephys.ElectrodeConfig.Electrode & key)
+                amp_len = read_amplifier_recording(
+                    ephys_dir / clock_file.replace("Clock", "AmplifierData"),
+                    NP2_FS_HZ,
+                    num_channels,
+                ).get_num_samples()
+
+            onix_ts = read_onix_ts(ephys_dir / clock_file)
+            onix_times.append(
+                extend_clock(onix_ts, amp_len, max_extrapolation=int(NP2_FS_HZ), name=clock_file)
+            )
             amp_lengths.append(amp_len)
+
         chunk_bounds = np.cumsum(amp_lengths)  # end of each chunk in the concatenated recording
 
         # Guard against raw files that changed since sorting (e.g. a truncated file re-copied in
         # full): the chunk boundaries must add up to the recording the sorter saw.
         units = (SortedSpikes.Unit.proj("spike_indices") & key).to_dicts()
         if units:
-            output_dir = get_sorting_root_dir() / (PreProcessing & key).fetch1("sorting_output_dir")
-            analyzer = si.load_sorting_analyzer(resolve_analyzer_dir(output_dir), load_extensions=False)
+            analyzer_dir = PreProcessing.paths(key).find_analyzer()
+            analyzer = si.load_sorting_analyzer(analyzer_dir, load_extensions=False)
             if chunk_bounds[-1] != analyzer.get_num_samples():
                 raise ValueError(
                     f"The AmplifierData files of this block add up to {chunk_bounds[-1]} samples, but "
@@ -1215,9 +1164,8 @@ def _get_sorted_spikes_analyzer(key: dict, curation_id: int) -> Path:
             raise FileNotFoundError(f"No curated analyzer for curation_id={curation_id} of {key}")
         logger.info(f"Using curated analyzer (curation_id={curation_id}) from: {analyzer_dir}")
         return analyzer_dir
-    output_dir = get_sorting_root_dir() / (PreProcessing & key).fetch1("sorting_output_dir")
     logger.info("Using raw analyzer (curation_id=-1)")
-    return resolve_analyzer_dir(output_dir)
+    return PreProcessing.paths(key).find_analyzer()
 
 
 # Defaults for UnitMatchingParamSet.params - used for any key missing from a given paramset's
@@ -1704,37 +1652,3 @@ class UnitMatching(dj.Computed):
             f"  {n_matched} matched to existing global units\n"
             f"  {n_new} new global units created"
         )
-
-
-def load_and_verify_binary_file(binary_file_path: Path, se_recording_obj: Any) -> Any:
-    """Load and verify binary recording file matches original recording.
-
-    Args:
-        binary_file_path: Path to binary recording file
-        se_recording_obj: Original SpikeInterface recording object
-
-    Returns:
-        Binary recording object with probe geometry
-
-    Raises:
-        ValueError: If sample counts don't match between files
-    """
-    import spikeinterface.extractors as se
-
-    binary_rec = se.read_binary(
-        binary_file_path,
-        sampling_frequency=se_recording_obj.get_sampling_frequency(),
-        dtype=se_recording_obj.dtype,
-        num_channels=se_recording_obj.get_num_channels(),
-        gain_to_uV=se_recording_obj.get_channel_gains()[0],
-    )
-    if binary_rec.get_num_samples() != se_recording_obj.get_num_samples():
-        raise ValueError(
-            f"Number of samples in binary file ({binary_rec.get_num_samples()})"
-            f" does not match the original recording ({se_recording_obj.get_num_samples()})."
-        )
-
-    binary_rec.set_probe(probe=se_recording_obj.get_probe(), in_place=True)
-    # force rename channel_ids?
-    # binary_rec._main_ids = se_recording_obj.get_channel_ids()
-    return binary_rec
