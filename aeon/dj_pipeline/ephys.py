@@ -82,6 +82,7 @@ class ElectrodeConfig(dj.Lookup):
         -> ProbeType.Electrode
         ---
         is_bad_channel=0: bool  # used to remove electrode from analysis
+        label='': varchar(16)
         """
 
 
