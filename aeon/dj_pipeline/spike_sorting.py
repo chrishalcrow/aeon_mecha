@@ -359,9 +359,11 @@ class PreProcessing(dj.Computed):
         sample_shifts = get_neuropixels_sample_shifts_from_probe(probe)
         si_recording.set_property("inter_sample_shift", sample_shifts)
 
-        pipeline_before = insert_bad_channels_into_pipeline(pipeline_before, electrodes_df, si_recording)
-        pipeline_after = insert_bad_channels_into_pipeline(pipeline_after, electrodes_df, si_recording)
         electrode_group_ids = si_recording.channel_ids[electrodes_df.channel_idx]
+
+        bad_channel_ids = electrode_group_ids[electrodes_df.is_bad_channel.to_numpy(dtype=bool)]
+        pipeline_before = insert_bad_channels_into_pipeline(pipeline_before, bad_channel_ids)
+        pipeline_after = insert_bad_channels_into_pipeline(pipeline_after, bad_channel_ids)
 
         si_recording = si.preprocessing.unsigned_to_signed(si_recording)
         si_recording = si.preprocessing.apply_preprocessing_pipeline(si_recording, pipeline_before)
@@ -370,7 +372,6 @@ class PreProcessing(dj.Computed):
         kept_channel_ids = [c for c in electrode_group_ids if c in si_recording.channel_ids]
         si_recording = si_recording.select_channels(kept_channel_ids)
 
-        # Run preprocessing and save results to output folder
         si_recording = si.preprocessing.apply_preprocessing_pipeline(si_recording, pipeline_after)
         si_recording.dump_to_pickle(file_path=paths.recording_pkl, relative_to=paths.task_dir)
 
